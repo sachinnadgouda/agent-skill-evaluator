@@ -1,0 +1,20 @@
+{
+  "cases": [
+    {
+      "id": "node-arithmetic",
+      "command": [
+        "node",
+        "-e",
+        "if(2+2!==4)process.exit(1)"
+      ]
+    },
+    {
+      "id": "node-string",
+      "command": [
+        "node",
+        "-e",
+        "if('abc'.toUpperCase()!=='ABC')process.exit(1)"
+      ]
+    }
+  ]
+}

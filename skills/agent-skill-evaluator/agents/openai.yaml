@@ -1,0 +1,3 @@
+interface:
+  display_name: "Agent Skill Evaluator"
+  short_description: "Evaluate agent skills using reproducible tests"

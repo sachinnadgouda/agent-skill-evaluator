@@ -1,0 +1,53 @@
+# IDE files
+.idea/
+.vscode/
+*.iml
+
+# Dependencies
+node_modules/
+
+# Build outputs and binaries
+dist/
+build/
+out/
+bin/
+*.exe
+*.test
+*.out
+*.coverprofile
+*.prof
+/skill-eval
+
+# Logs, temporary files, and caches
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+*~
+.cache/
+.npm/
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment and secret files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Generated evaluation reports and test artifacts
+**/reports/
+test-results/
+test-artifacts/
+playwright-report/
+
+# Local packaged archive
+/agent-skill-evaluator.zip

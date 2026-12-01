@@ -1,0 +1,19 @@
+name: CI
+on: [ push, pull_request ]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: cd engine && npm install && npm run build
+      - run: go test ./...
+      - run: go build -o skill-eval ./cmd/skill-eval
+      - run: ./skill-eval validate examples/sample-skill
+      - run: ./skill-eval evaluate examples/sample-skill
+      - run: ./skill-eval report examples/sample-skill
