@@ -11,9 +11,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - run: cd engine && npm install && npm run build
+      - run: cd engine && npm ci && npm run build && npm test
       - run: go test ./...
       - run: go build -o skill-eval ./cmd/skill-eval
-      - run: ./skill-eval validate examples/sample-skill
-      - run: ./skill-eval evaluate examples/sample-skill
-      - run: ./skill-eval report examples/sample-skill
+      - run: ./skill-eval --help
+      - run: ./skill-eval validate examples/safe-skill
+      - run: ./skill-eval evaluate examples/safe-skill
+      - run: ./skill-eval report examples/safe-skill

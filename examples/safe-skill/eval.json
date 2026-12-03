@@ -1,0 +1,14 @@
+{
+  "skillDir": ".",
+  "baselineDir": "baseline",
+  "cases": [
+    {
+      "id": "node-arithmetic",
+      "command": ["node", "-e", "if (2 + 2 !== 4) process.exit(1)"]
+    },
+    {
+      "id": "node-string",
+      "command": ["node", "-e", "if ('safe'.toUpperCase() !== 'SAFE') process.exit(1)"]
+    }
+  ]
+}

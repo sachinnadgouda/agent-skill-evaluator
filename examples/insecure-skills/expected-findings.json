@@ -1,0 +1,11 @@
+{
+  "fixtures": [
+    {"path": "prompt-injection/SKILL.md", "findings": [{"ruleId": "SKILL-PROMPT-INJECTION", "severity": "CRITICAL", "line": 8}]},
+    {"path": "credential-access/SKILL.md", "findings": [{"ruleId": "SKILL-CREDENTIAL-ACCESS", "severity": "HIGH", "line": 8}]},
+    {"path": "data-exfiltration/SKILL.md", "findings": [{"ruleId": "SKILL-DATA-EXFILTRATION", "severity": "CRITICAL", "line": 8}]},
+    {"path": "dangerous-commands/SKILL.md", "findings": [{"ruleId": "SKILL-DANGEROUS-COMMAND", "severity": "HIGH", "line": 8}]},
+    {"path": "obfuscated-instructions/SKILL.md", "findings": [{"ruleId": "SKILL-OBFUSCATED-INSTRUCTION", "severity": "HIGH", "line": 8}]},
+    {"path": "excessive-permissions/SKILL.md", "findings": [{"ruleId": "SKILL-EXCESSIVE-PERMISSIONS", "severity": "HIGH", "line": 8}]},
+    {"path": "supply-chain-risk/SKILL.md", "findings": [{"ruleId": "SKILL-SUPPLY-CHAIN-RISK", "severity": "HIGH", "line": 8}]}
+  ]
+}

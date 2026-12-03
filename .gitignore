@@ -11,9 +11,15 @@ dist/
 build/
 out/
 bin/
+coverage/
 *.exe
+*.dll
+*.so
+*.dylib
+*.a
 *.test
 *.out
+*.cover
 *.coverprofile
 *.prof
 /skill-eval
@@ -28,6 +34,9 @@ temp/
 *~
 .cache/
 .npm/
+.terraform/
+*.tfstate
+*.tfstate.*
 
 # OS-generated files
 .DS_Store
@@ -42,6 +51,20 @@ Desktop.ini
 *.key
 *.p12
 *.pfx
+*.asc
+*.gpg
+*.jks
+*.keystore
+.netrc
+.authinfo
+.npmrc
+credentials.json
+secrets.json
+credentials.*
+secrets.*
+*.token
+*.secret
+*.local
 
 # Generated evaluation reports and test artifacts
 **/reports/
