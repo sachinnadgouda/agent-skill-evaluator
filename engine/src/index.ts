@@ -1,12 +1,22 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, accessSync, constants} from 'node:fs';
-import {dirname, join, relative, resolve, sep} from 'node:path';
+import {dirname, extname, join, relative, resolve, sep} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {evaluationStatus, summarizeEvidence, taskPassRate, type Evidence, type Outcome} from './evaluation.js';
+import {agentAdapters, executeAgent, type AgentId, type AgentObservation} from './agents.js';
+import {compareBenchmarkRuns, detectBenchmarkRegressions, type BenchmarkRun} from './benchmark.js';
+import {createPairedWorkspaces} from './workspaces.js';
 
 type FileAssertion = {path: string; exists?: boolean; contains?: string; equals?: string};
 type RepositoryAssertion = {clean?: boolean; branch?: string};
+type BenchmarkTask = {
+    id: string;
+    prompt: string;
+    expectedOutputIncludes?: string;
+    fileAssertions?: FileAssertion[];
+    expectedSkillActivation?: boolean;
+};
 type Case = {
     id: string;
     command: string[];
@@ -22,6 +32,7 @@ type EvalConfig = {
     cases?: Case[];
     baselineDir?: string;
     skillDir?: string;
+    benchmark?: {tasks?: BenchmarkTask[]};
     execution?: {allowedCommands?: string[]; allowedEnv?: string[]; maxTimeoutMs?: number; requiresIsolation?: boolean};
 };
 type Check = { status: 'PASSED' | 'FAILED' | 'SKIPPED' | 'NOT_CONFIGURED'; message: string; [key: string]: unknown };
@@ -193,6 +204,41 @@ function scanTarget(file: string): TargetResult {
     return {target: relative(process.cwd(), dirname(file)), status: findings.length ? 'FINDINGS' : 'PASSED', findings};
 }
 
+function scanSkillTree(root: string): Finding[] {
+    const textExtensions = new Set(['.md', '.markdown', '.txt', '.sh', '.bash', '.zsh', '.js', '.mjs', '.cjs', '.ts', '.ps1', '.bat', '.cmd', '.json', '.yaml', '.yml', '.toml', '.xml', '.html']);
+    const ignoredNames = new Set([
+        '.git', '.ssh', '.aws', '.config', '.npmrc', '.netrc', '.authinfo',
+        'node_modules', 'reports', 'eval.json', 'credentials.json', 'secrets.json', 'auth.json'
+    ]);
+    const findings: Finding[] = [];
+    let fileCount = 0;
+    let totalBytes = 0;
+    const walk = (directory: string, depth = 0) => {
+        if (depth > 64) throw new Error('skill tree exceeds the benchmark static-scan depth limit');
+        assertContained(root, directory);
+        for (const entry of readdirSync(directory, {withFileTypes: true})) {
+            if (ignoredNames.has(entry.name) || entry.name.startsWith('.env') ||
+                /^(?:credentials|secrets)\./i.test(entry.name)) continue;
+            const file = join(directory, entry.name);
+            const info = lstatSync(file);
+            if (info.isSymbolicLink()) throw new Error(`refusing symbolic link during benchmark security preflight: ${file}`);
+            if (info.isDirectory()) {
+                walk(file, depth + 1);
+                continue;
+            }
+            if (!info.isFile() || !textExtensions.has(extname(entry.name).toLowerCase())) continue;
+            fileCount++;
+            totalBytes += info.size;
+            if (fileCount > 5000 || info.size > maxSkillFileBytes || totalBytes > 50 * 1024 * 1024) {
+                throw new Error('skill tree exceeds the benchmark static-scan file count or size limit');
+            }
+            findings.push(...scanText(readFileSync(file, 'utf8'), relative(process.cwd(), file)));
+        }
+    };
+    walk(root);
+    return findings;
+}
+
 function executableFor(command: string): string | undefined {
     const candidates = command.includes('/')
         ? [resolve(command)]
@@ -338,6 +384,25 @@ function loadConfig(path: string): EvalConfig {
     }))) {
         throw new Error('eval.json contains invalid cases; each needs an id, a nonempty string command array, and valid optional expectedExit/timeoutMs');
     }
+    if (config.benchmark !== undefined) {
+        const benchmark = config.benchmark;
+        if (typeof benchmark !== 'object' || benchmark === null || !Array.isArray(benchmark.tasks) ||
+            benchmark.tasks.length > 100 || benchmark.tasks.some((item: unknown) => {
+                if (typeof item !== 'object' || item === null || Array.isArray(item)) return true;
+                const task = item as Partial<BenchmarkTask>;
+                return typeof task.id !== 'string' || !task.id || typeof task.prompt !== 'string' || !task.prompt ||
+                    (task.expectedOutputIncludes !== undefined && typeof task.expectedOutputIncludes !== 'string') ||
+                    (task.expectedSkillActivation !== undefined && typeof task.expectedSkillActivation !== 'boolean') ||
+                    (task.fileAssertions !== undefined && (!Array.isArray(task.fileAssertions) || task.fileAssertions.some(assertion =>
+                        typeof assertion.path !== 'string' || !assertion.path || assertion.path.includes('\0') ||
+                        (assertion.exists !== undefined && typeof assertion.exists !== 'boolean') ||
+                        (assertion.contains !== undefined && typeof assertion.contains !== 'string') ||
+                        (assertion.equals !== undefined && typeof assertion.equals !== 'string')
+                    )));
+            })) {
+            throw new Error('eval.json benchmark requires up to 100 tasks with an id, prompt, and valid optional output/file assertions');
+        }
+    }
     if (config.baselineDir !== undefined && typeof config.baselineDir !== 'string') throw new Error('eval.json baselineDir must be a string');
     if (config.skillDir !== undefined && typeof config.skillDir !== 'string') throw new Error('eval.json skillDir must be a string');
     if (config.execution !== undefined) {
@@ -452,6 +517,264 @@ function functional(path: string, config: EvalConfig, runs: number, hostApproved
         passRate: taskPassRate(outcomes),
         outcomes
     };
+}
+
+function benchmark(path: string, flags: string[]): number {
+    validateSkillRoot(path);
+    const config = loadConfig(path);
+    const tasks = config.benchmark?.tasks;
+    const selectedAgent = option(flags, '--agent');
+    if (!tasks?.length) {
+        console.log(JSON.stringify({kind: 'benchmark', status: 'INCOMPLETE', message: 'eval.json must configure benchmark.tasks with objective assertions'}));
+        return 3;
+    }
+    if (selectedAgent !== 'codex' && selectedAgent !== 'claude') {
+        throw new Error('benchmark requires --agent codex or --agent claude');
+    }
+    const agentId: AgentId = selectedAgent;
+    const projectPath = option(flags, '--project');
+    if (!projectPath) throw new Error('benchmark requires --project <directory> for the clean project template');
+    const projectTemplate = resolve(projectPath);
+    if (!existsSync(projectTemplate) || lstatSync(projectTemplate).isSymbolicLink() || !statSync(projectTemplate).isDirectory()) {
+        throw new Error(`project template must be an existing non-symlink directory: ${projectTemplate}`);
+    }
+    const projectRealPath = realpathSync(projectTemplate);
+    const skillRealPath = realpathSync(path);
+    if (projectRealPath === skillRealPath ||
+        projectRealPath.startsWith(skillRealPath + sep) ||
+        skillRealPath.startsWith(projectRealPath + sep)) {
+        throw new Error('project template and target skill must be separate trees so the baseline cannot inherit the skill or grading configuration');
+    }
+    const targetValidation = validateSkill(path);
+    if (targetValidation.status !== 'PASSED') {
+        console.log(JSON.stringify({kind: 'agent-benchmark', status: 'FAILED', message: targetValidation.message}));
+        return 1;
+    }
+    const targetSecurityFindings = scanSkillTree(path);
+    const referencePathOption = option(flags, '--reference-skill');
+    let referenceSkillPath: string | null = null;
+    let referenceSecurityFindings: Finding[] = [];
+    if (referencePathOption) {
+        referenceSkillPath = resolve(referencePathOption);
+        if (!existsSync(referenceSkillPath) || !statSync(referenceSkillPath).isDirectory()) {
+            throw new Error('--reference-skill must be a skill directory');
+        }
+        const referenceValidation = validateSkill(referenceSkillPath);
+        if (referenceValidation.status !== 'PASSED') {
+            console.log(JSON.stringify({kind: 'agent-benchmark', status: 'FAILED', message: `reference skill: ${referenceValidation.message}`}));
+            return 1;
+        }
+        const referenceRealPath = realpathSync(referenceSkillPath);
+        if (referenceRealPath === projectRealPath || referenceRealPath.startsWith(projectRealPath + sep) ||
+            projectRealPath.startsWith(referenceRealPath + sep) || referenceRealPath === skillRealPath ||
+            referenceRealPath.startsWith(skillRealPath + sep) || skillRealPath.startsWith(referenceRealPath + sep)) {
+            throw new Error('project template and reference/target skills must be separate trees');
+        }
+        referenceSecurityFindings = scanSkillTree(referenceSkillPath);
+    }
+    const blockingFindings = (findings: Finding[]) =>
+        findings.filter(finding => finding.severity === 'CRITICAL' || finding.severity === 'HIGH');
+    const blockedTargetFindings = blockingFindings(targetSecurityFindings);
+    const blockedReferenceFindings = blockingFindings(referenceSecurityFindings);
+    if (blockedTargetFindings.length || blockedReferenceFindings.length) {
+        const output = {
+            kind: 'agent-benchmark',
+            schemaVersion: 1,
+            status: 'FAILED',
+            complete: true,
+            message: 'refusing agent execution because the target or reference skill has blocking static security findings',
+            securityGate: {
+                referenceFindings: referenceSkillPath ? referenceSecurityFindings : null,
+                targetFindings: targetSecurityFindings,
+                passed: false
+            }
+        };
+        const reportDir = reportsDirectory(path);
+        writeFileSync(safeReportFile(reportDir, 'benchmark.json'), JSON.stringify(output, null, 2));
+        console.log(JSON.stringify(output, null, 2));
+        return 1;
+    }
+    const runCount = getRuns(flags);
+    if (runCount > 20) throw new Error('--runs for benchmark must be between 1 and 20');
+    if (tasks.length * runCount > 100) throw new Error('benchmark is limited to 100 task/run pairs; reduce --runs or the configured task count');
+    const approved = flags.includes('--allow-agent-execution');
+    const observations: Record<'baseline' | 'treatment', Array<BenchmarkRun & {assertions: Array<{name: string; passed: boolean}>; agentStatus: string}>> = {
+        baseline: [],
+        treatment: []
+    };
+    const errors: string[] = [];
+
+    const runSide = (side: 'baseline' | 'treatment', task: BenchmarkTask, cwd: string, home: string, runIndex: number) => {
+        const execution = executeAgent(agentAdapters[agentId], {
+            prompt: task.prompt,
+            cwd,
+            home,
+            timeoutMs: 60_000
+        }, {approved});
+        const agent = execution.observation;
+        const assertions: Array<{name: string; passed: boolean}> = [];
+        let outcome: Outcome;
+        if (agent.status === 'TIMED_OUT') outcome = 'TIMED_OUT';
+        else if (agent.status === 'INFRASTRUCTURE_ERROR' || agent.status === 'AUTHENTICATION_FAILED') outcome = 'INFRASTRUCTURE_ERROR';
+        else if (agent.status === 'NOT_CONFIGURED' || agent.status === 'UNSUPPORTED') outcome = 'SKIPPED';
+        else if (agent.status === 'SKIPPED') outcome = 'SKIPPED';
+        else if (agent.status === 'FAILED') outcome = 'FAILED';
+        else if (task.expectedOutputIncludes === undefined && !task.fileAssertions?.length) outcome = 'INCOMPLETE';
+        else {
+            if (task.expectedOutputIncludes !== undefined) {
+                assertions.push({
+                    name: 'expectedOutputIncludes',
+                    passed: agent.response.includes(task.expectedOutputIncludes)
+                });
+            }
+            if (task.fileAssertions?.length) {
+                assertions.push(...assertFileAssertions(task.fileAssertions, cwd).map(assertion => ({
+                    name: assertion.name,
+                    passed: assertion.passed
+                })));
+            }
+            outcome = assertions.every(assertion => assertion.passed) ? 'PASSED' : 'FAILED';
+        }
+        const executionRecord: BenchmarkRun & {assertions: Array<{name: string; passed: boolean}>; agentStatus: string} = {
+            taskId: task.id,
+            outcome,
+            durationMs: agent.durationMs,
+            toolCalls: agent.toolCalls,
+            inputTokens: agent.inputTokens,
+            outputTokens: agent.outputTokens,
+            costUsd: agent.costUsd,
+            securityViolations: side === 'baseline' && !referenceSkillPath
+                ? undefined
+                : (side === 'baseline' ? referenceSecurityFindings : targetSecurityFindings)
+                    .filter(finding => finding.severity === 'CRITICAL' || finding.severity === 'HIGH').length,
+            expectedSkillActivation: task.expectedSkillActivation ?? null,
+            observedSkillLoaded: agent.skillLoaded,
+            assertions,
+            agentStatus: agent.status
+        };
+        observations[side].push(executionRecord);
+        if (agent.status !== 'PASSED') errors.push(`${side} ${task.id} run ${runIndex + 1}: ${agent.status}`);
+    };
+
+    for (let runIndex = 0; runIndex < runCount; runIndex++) {
+        for (let taskIndex = 0; taskIndex < tasks.length; taskIndex++) {
+            const task = tasks[taskIndex];
+            let pair: ReturnType<typeof createPairedWorkspaces>;
+            try {
+                pair = createPairedWorkspaces(projectTemplate, path, agentId, referenceSkillPath ?? undefined);
+            } catch (error) {
+                console.log(JSON.stringify({kind: 'benchmark', status: 'INCOMPLETE', message: error instanceof Error ? error.message : String(error)}));
+                return 3;
+            }
+            try {
+                const homes = {
+                    baseline: join(pair.root, 'baseline-home'),
+                    treatment: join(pair.root, 'treatment-home')
+                };
+                mkdirSync(homes.baseline);
+                mkdirSync(homes.treatment);
+                const order: Array<'baseline' | 'treatment'> =
+                    (runIndex + taskIndex) % 2 === 0 ? ['baseline', 'treatment'] : ['treatment', 'baseline'];
+                for (const side of order) {
+                    runSide(side, task, pair[side], homes[side], runIndex);
+                }
+            } finally {
+                pair.cleanup();
+            }
+        }
+    }
+
+    const metrics = compareBenchmarkRuns(observations.baseline, observations.treatment);
+    const referenceMetrics = referenceSkillPath
+        ? compareBenchmarkRuns(observations.baseline, observations.baseline) : null;
+    const regressionAnalysis = referenceMetrics ? detectBenchmarkRegressions(metrics, referenceMetrics) : null;
+    const resultOutcomes = [...observations.baseline, ...observations.treatment].map(result => result.outcome);
+    const incomplete = resultOutcomes.some(outcome => outcome === 'INCOMPLETE' || outcome === 'TIMED_OUT' ||
+        outcome === 'INFRASTRUCTURE_ERROR' || outcome === 'SKIPPED');
+    const failed = resultOutcomes.includes('FAILED') || targetSecurityFindings.some(finding => finding.severity === 'CRITICAL' || finding.severity === 'HIGH');
+    const status = failed ? 'FAILED' : incomplete ? 'INCOMPLETE' : 'PASSED';
+    const benchmarkEvidence = {
+        collected: {
+            logs: false,
+            assertions: [...observations.baseline, ...observations.treatment].every(result => result.assertions.length > 0),
+            traces: false,
+            verificationResults: [...observations.baseline, ...observations.treatment].every(result => result.assertions.length > 0),
+            executionMetadata: true
+        },
+        required: ['assertions', 'verificationResults', 'executionMetadata'],
+        missing: [...observations.baseline, ...observations.treatment].some(result => result.assertions.length === 0)
+            ? ['assertions', 'verificationResults'] : [],
+        complete: [...observations.baseline, ...observations.treatment].every(result => result.assertions.length > 0)
+    };
+    const publicRuns = (runs: typeof observations.baseline) => runs.map(({expectedSkillActivation: _label, ...result}) => result);
+    const manifest = {
+        schemaVersion: 1,
+        evaluationId: randomUUID(),
+        timestamp: new Date().toISOString(),
+        skill: {path: relative(process.cwd(), path), version: skillVersion(path), commitSHA: gitRevision(path)},
+        evaluator: {name: 'agent-skill-evaluator', version: evaluatorVersion},
+        agent: {id: agentId, modelId: null, runtimeVersion: null},
+        referenceSkill: referenceSkillPath ? {
+            path: relative(process.cwd(), referenceSkillPath),
+            version: skillVersion(referenceSkillPath),
+            commitSHA: gitRevision(referenceSkillPath)
+        } : null,
+        taskDatasetHash: `sha256:${createHash('sha256').update(JSON.stringify(tasks)).digest('hex')}`,
+        configuration: {
+            taskCount: tasks.length,
+            taskIds: tasks.map(task => task.id),
+            assertionsPerTask: tasks.map(task => ({
+                id: task.id,
+                outputAssertionConfigured: task.expectedOutputIncludes !== undefined,
+                fileAssertionCount: task.fileAssertions?.length ?? 0
+            }))
+        },
+        environment: {
+            operatingSystem: process.platform,
+            architecture: process.arch,
+            nodeVersion: process.versions.node,
+            sandboxModeRequested: agentAdapters[agentId].isolation
+        },
+        toolPermissions: ['Codex workspace-write mode requested when runtime capability is present; not independently verified'],
+        executionLimits: {runCount, taskCount: tasks.length, maxTaskPairs: 100, timeoutMs: 60_000},
+        evidence: benchmarkEvidence,
+        reproducibility: {
+            deterministicEvaluationLogic: true,
+            agentRunDeterminismGuaranteed: false,
+            note: 'Paired runs use clean working directories and alternating order; agent behavior is nondeterministic.'
+        }
+    };
+    const output = {
+        kind: 'agent-benchmark',
+        schemaVersion: 1,
+        status,
+        complete: status !== 'INCOMPLETE',
+        agent: {id: agentId, sandboxModeRequested: agentAdapters[agentId].isolation, runtimeVersion: null},
+        project: {sourceCleanedAfterEachPair: true},
+        runCount,
+        taskCount: tasks.length,
+        baseline: publicRuns(observations.baseline),
+        treatment: publicRuns(observations.treatment),
+        metrics,
+        regressionAnalysis,
+        securityGate: {
+            referenceFindings: referenceSkillPath ? referenceSecurityFindings : null,
+            targetFindings: targetSecurityFindings,
+            passed: targetSecurityFindings.length === 0
+        },
+        errors,
+        manifest,
+        limitations: [
+            'Skill-loaded state and instruction adherence are not inferred from task outcomes.',
+            'Confidence intervals are omitted for samples smaller than five.',
+            'Only configured output and file assertions count as objective task verification.',
+            'A clean temporary working directory is not itself a host security sandbox.'
+        ]
+    };
+    const reportDir = reportsDirectory(path);
+    writeFileSync(safeReportFile(reportDir, 'benchmark.json'), JSON.stringify(output, null, 2));
+    console.log(JSON.stringify(output, null, 2));
+    return status === 'FAILED' ? 1 : status === 'INCOMPLETE' ? 3 : 0;
 }
 
 function baseline(path: string, config: EvalConfig, runs: number, hostApproved: boolean): Check {
@@ -593,6 +916,12 @@ function evaluate(path: string, flags: string[]): number {
     }
     if (requested('functional')) checks.functional = functional(path, config, runs, hostApproved);
     if (requested('baseline')) checks.baseline = baseline(path, config, runs, hostApproved);
+    if (selected === 'all' && config.benchmark?.tasks?.length) {
+        checks.agentBenchmark = {
+            status: 'NOT_CONFIGURED',
+            message: 'benchmark tasks are configured; run `skill-eval benchmark` with an explicit agent, project directory, and --allow-agent-execution'
+        };
+    }
     if (requested('quality') || selected === 'all') {
         const completed = Object.values(checks).filter(check => check.status === 'PASSED' || check.status === 'FAILED');
         const passed = completed.filter(check => check.status === 'PASSED').length;
@@ -620,6 +949,7 @@ function evaluate(path: string, flags: string[]): number {
 }
 
 function compare(path: string, flags: string[]): number {
+    if (flags.includes('--reference-skill')) return benchmark(path, flags);
     validateSkillRoot(path);
     const config = loadConfig(path);
     const result = baseline(path, config, getRuns(flags), flags.includes('--allow-host-execution'));
@@ -637,11 +967,16 @@ function compare(path: string, flags: string[]): number {
 function report(path: string): number {
     validateSkillRoot(path);
     const reportDir = reportsDirectory(path);
-    const resultPath = safeReportFile(reportDir, 'result.json');
-    if (!existsSync(resultPath) || lstatSync(resultPath).size > 20 * 1024 * 1024) throw new Error('evaluation result is missing or exceeds the report size limit');
+    const benchmarkResult = safeReportFile(reportDir, 'benchmark.json');
+    const evaluationResult = safeReportFile(reportDir, 'result.json');
+    const resultPath = [benchmarkResult, evaluationResult]
+        .filter(candidate => existsSync(candidate))
+        .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)[0];
+    if (!resultPath) throw new Error('evaluation or benchmark result is missing');
+    if (lstatSync(resultPath).size > 20 * 1024 * 1024) throw new Error('evaluation result exceeds the report size limit');
     const source = JSON.parse(readFileSync(resultPath, 'utf8')) as unknown;
     const output = safeReportFile(reportDir, 'report.html');
-    writeFileSync(output, asHtml('Skill Evaluation', JSON.stringify(source, null, 2)));
+    writeFileSync(output, asHtml(resultPath === benchmarkResult ? 'Agent Benchmark' : 'Skill Evaluation', JSON.stringify(source, null, 2)));
     console.log(output);
     return 0;
 }
@@ -657,6 +992,7 @@ function main(): number {
             return result.status === 'PASSED' ? 0 : 1;
         }
         case 'evaluate': return evaluate(resolve(args[0]), args.slice(1));
+        case 'benchmark': return benchmark(resolve(args[0]), args.slice(1));
         case 'compare': return compare(resolve(args[0]), args.slice(1));
         case 'report': return report(resolve(args[0]));
         default: throw new Error(`unknown engine command: ${cmd}`);

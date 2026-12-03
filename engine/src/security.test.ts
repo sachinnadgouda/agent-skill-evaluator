@@ -85,6 +85,24 @@ test('default, --all, and --checks all select equivalent full-suite checks', () 
     assert.deepEqual(signature(outputs[0]), signature(outputs[2]));
 });
 
+test('default full evaluation stays incomplete when live benchmark tasks lack explicit agent setup', () => {
+    const target = mkdtempSync(join(tmpdir(), 'skill-eval-benchmark-config-test-'));
+    try {
+        writeFileSync(join(target, 'SKILL.md'), '---\nname: temporary\ndescription: test\n---\n');
+        writeFileSync(join(target, 'eval.json'), JSON.stringify({
+            benchmark: {tasks: [{id: 'task', prompt: 'synthetic', expectedOutputIncludes: 'answer'}]}
+        }));
+        const result = spawnSync(process.execPath, [engine, 'evaluate', target], {cwd: root, encoding: 'utf8'});
+        assert.equal(result.status, 3, result.stderr);
+        const output = JSON.parse(result.stdout) as {complete: boolean; checks: {agentBenchmark: {status: string; message: string}}};
+        assert.equal(output.complete, false);
+        assert.equal(output.checks.agentBenchmark.status, 'NOT_CONFIGURED');
+        assert.match(output.checks.agentBenchmark.message, /skill-eval benchmark/);
+    } finally {
+        rmSync(target, {recursive: true, force: true});
+    }
+});
+
 test('configured but missing baseline directory is incomplete, not a failed comparison pass', () => {
     const target = mkdtempSync(join(tmpdir(), 'skill-eval-baseline-test-'));
     try {

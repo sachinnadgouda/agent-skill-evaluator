@@ -51,6 +51,34 @@ Expected assertion literals are omitted from manifests and common
 credential-shaped log text is redacted, but redaction is best-effort rather
 than a secret boundary.
 
+The optional agent benchmark is a separate, explicitly consented path. It
+copies the project into clean baseline/treatment directories, rejects symlinks
+and oversized inputs, excludes common credential/config files, and installs
+the target skill only in treatment. A bounded static preflight scans text-based
+skill files (excluding evaluation config and common credential files) and stops
+before agent startup on blocking findings. The Codex adapter checks that its
+installed CLI advertises `--sandbox workspace-write` and requests that mode.
+This check does not independently verify the agent CLI's sandbox implementation or
+containment. Claude is reported unsupported until a sandbox mode can be
+verified. Critical/high static findings in either skill stop the benchmark
+before an agent process is started. The benchmark subprocess gets a minimal
+environment and a temporary home, but the evaluator cannot guarantee that an
+agent CLI or operating-system credential store is isolated from credentials.
+Do not opt in on a sensitive host or assume private grading material is
+protected from a malicious agent.
+Task prompts and expected assertion values are kept out of the project copy and
+benchmark report, but the host process running the evaluator necessarily has
+access to them.
+
+Benchmark reports separate task correctness, duration, available usage,
+security findings, activation evidence, and regression labels; there is no
+combined quality score. Skill-load state and instruction adherence remain
+unknown unless the adapter observes them directly. Confidence intervals are
+omitted below five completed task outcomes, and repeated agent runs remain
+nondeterministic. `reports/benchmark.json` records its dataset hash and
+evidence completeness; raw agent response text and expected assertion literals
+are not serialized.
+
 `validate-archive` validates zip central-directory entries and bounded
 uncompressed content without extracting files. It rejects absolute/traversal
 paths, symlinks, special files, and excessive entry or size counts. This check

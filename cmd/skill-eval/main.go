@@ -21,7 +21,8 @@ Commands:
   validate <path>       Validate SKILL.md, frontmatter, and local references
   validate-archive <zip> Validate archive entries without extracting them
   compare <path>        Compare configured baseline and skill test cases
-  report <path>         Generate HTML from the latest evaluation result
+  benchmark <path>      Run paired agent evaluation (Codex capability-gated)
+  report <path>         Generate HTML from the latest evaluation or benchmark
   help [command]        Show command help
   --version, -v         Show version
   --help, -h            Show help
@@ -29,6 +30,8 @@ Commands:
 An evaluation with no category selected runs all applicable checks. Functional
 and baseline checks require configuration and explicit host-execution consent,
 or are reported as skipped; the overall evaluation is incomplete, not successful.
+Configured live benchmark tasks remain incomplete until the explicit benchmark
+command is run with an agent, project template, and consent.
 
 Examples:
   skill-eval evaluate ./my-skill --allow-host-execution
@@ -38,6 +41,8 @@ Examples:
   skill-eval security scan ./my-skill --strict
   skill-eval validate ./my-skill
   skill-eval compare ./my-skill
+  skill-eval benchmark ./my-skill --agent codex --project ./task --allow-agent-execution
+  skill-eval compare ./my-skill --reference-skill ./previous-skill --agent codex --project ./task --allow-agent-execution
 
 Exit codes:
   0  Requested checks completed and passed
@@ -64,7 +69,7 @@ func run(args []string) int {
 	}
 	if args[0] == "help" {
 		if len(args) == 1 || args[1] == "evaluate" || args[1] == "security" ||
-			args[1] == "validate" || args[1] == "validate-archive" || args[1] == "compare" || args[1] == "report" {
+			args[1] == "validate" || args[1] == "validate-archive" || args[1] == "compare" || args[1] == "benchmark" || args[1] == "report" {
 			fmt.Print(commandHelp(args[1:]))
 			return 0
 		}
@@ -102,7 +107,7 @@ func run(args []string) int {
 		}
 		fmt.Println("archive entries are safe")
 		return 0
-	} else if command != "evaluate" && command != "validate" && command != "compare" && command != "report" {
+	} else if command != "evaluate" && command != "validate" && command != "compare" && command != "benchmark" && command != "report" {
 		fmt.Fprintf(os.Stderr, "unknown command %q; run `skill-eval --help`\n", command)
 		return 2
 	}
@@ -155,6 +160,11 @@ func run(args []string) int {
 func validateArgs(args []string) error {
 	cmd := args[0]
 	hasAll := false
+	hasReferenceSkill := false
+	hasAgentOption := false
+	hasProjectOption := false
+	hasAgentConsent := false
+	hasHostConsent := false
 	checks := ""
 	for i := 2; i < len(args); i++ {
 		arg := args[i]
@@ -176,6 +186,39 @@ func validateArgs(args []string) error {
 			if cmd != "evaluate" && cmd != "compare" {
 				return fmt.Errorf("--allow-host-execution is only supported by evaluate or compare")
 			}
+			hasHostConsent = true
+		case "--allow-agent-execution":
+			if cmd != "benchmark" && cmd != "compare" {
+				return fmt.Errorf("--allow-agent-execution is only supported by benchmark or skill-version compare")
+			}
+			hasAgentConsent = true
+		case "--agent":
+			if cmd != "benchmark" && cmd != "compare" {
+				return fmt.Errorf("--agent is only supported by benchmark or skill-version compare")
+			}
+			if i+1 >= len(args) || (args[i+1] != "codex" && args[i+1] != "claude") {
+				return fmt.Errorf("--agent requires codex or claude")
+			}
+			hasAgentOption = true
+			i++
+		case "--project":
+			if cmd != "benchmark" && cmd != "compare" {
+				return fmt.Errorf("--project is only supported by benchmark or skill-version compare")
+			}
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "--") {
+				return fmt.Errorf("--project requires a directory path")
+			}
+			hasProjectOption = true
+			i++
+		case "--reference-skill":
+			if cmd != "compare" {
+				return fmt.Errorf("--reference-skill is only supported by compare")
+			}
+			if i+1 >= len(args) || args[i+1] == "" || strings.HasPrefix(args[i+1], "--") {
+				return fmt.Errorf("--reference-skill requires a skill directory path")
+			}
+			hasReferenceSkill = true
+			i++
 		case "--checks", "--runs", "--format", "--output":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
 				return fmt.Errorf("%s requires a value", arg)
@@ -192,8 +235,8 @@ func validateArgs(args []string) error {
 				}
 				checks = value
 			case "--runs":
-				if cmd != "evaluate" && cmd != "compare" {
-					return fmt.Errorf("--runs is only supported by evaluate or compare")
+				if cmd != "evaluate" && cmd != "compare" && cmd != "benchmark" {
+					return fmt.Errorf("--runs is only supported by evaluate, compare, or benchmark")
 				}
 			case "--format":
 				if cmd != "security-scan" || (value != "json" && value != "html") {
@@ -211,6 +254,17 @@ func validateArgs(args []string) error {
 				return fmt.Errorf("unknown flag %q; run `skill-eval %s --help`", arg, cmd)
 			}
 			return fmt.Errorf("unexpected argument %q", arg)
+		}
+	}
+	if cmd == "compare" && (hasReferenceSkill || hasAgentOption || hasProjectOption || hasAgentConsent) {
+		if !hasReferenceSkill {
+			return fmt.Errorf("agent comparison options require --reference-skill <directory>")
+		}
+		if !hasAgentOption || !hasProjectOption {
+			return fmt.Errorf("skill-version comparison requires both --agent and --project")
+		}
+		if hasHostConsent {
+			return fmt.Errorf("--allow-host-execution is not used by agent comparison; use --allow-agent-execution")
 		}
 	}
 	if hasAll && checks != "" && checks != "all" {
@@ -249,6 +303,8 @@ Usage: skill-eval evaluate <path> [--all] [--checks all|security|structure|funct
 
 With no category flag, --all, and --checks all, the same full suite runs.
 Missing functional/baseline configuration is reported as skipped/incomplete.
+Configured live benchmark tasks require the explicit benchmark command and
+agent-execution consent; evaluate reports them incomplete until then.
 Configured host commands require both an allowlist and explicit opt-in; required
 isolation is skipped if an isolation backend is unavailable.
 `
@@ -264,7 +320,9 @@ Usage: skill-eval security scan <path> [--strict] [--recursive] [--format json|h
 	case "validate-archive":
 		return "Validate a zip archive's paths, entry types, and uncompressed size limits without extraction.\n\nUsage: skill-eval validate-archive <zip>\n"
 	case "compare":
-		return "Compare configured baseline and skill test cases.\n\nUsage: skill-eval compare <path> [--runs N] [--allow-host-execution]\nRequires eval.json with cases and baselineDir. Host commands require an allowlist and explicit opt-in.\n"
+		return "Compare configured baseline test cases or two skill versions.\n\nUsage: skill-eval compare <path> [--runs N] [--allow-host-execution]\n       skill-eval compare <path> --reference-skill <directory> --agent codex|claude --project <directory> [--runs N] [--allow-agent-execution]\nSkill-version comparisons require objective benchmark assertions in eval.json.\n"
+	case "benchmark":
+		return "Run paired baseline-versus-skill tasks through an agent adapter.\n\nUsage: skill-eval benchmark <path> --agent codex|claude --project <directory> [--runs N] [--allow-agent-execution]\nRequires eval.json benchmark.tasks with objective output or file assertions. Codex requires a CLI-advertised workspace-write sandbox; Claude is currently unsupported because no verified sandbox mode is implemented. Agent execution requires explicit consent; unsupported isolation or missing tools are reported incomplete.\n"
 	case "report":
 		return "Generate an HTML report from the saved evaluation result.\n\nUsage: skill-eval report <path>\n"
 	default:
