@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 const rootHelp = `skill-eval evaluates agent skills for structure, security, behavior, and quality.
 
@@ -19,6 +19,7 @@ Commands:
   evaluate <path>       Run all configured evaluations (the default)
   security scan <path>  Analyze security risks without executing the skill
   validate <path>       Validate SKILL.md, frontmatter, and local references
+  validate-archive <zip> Validate archive entries without extracting them
   compare <path>        Compare configured baseline and skill test cases
   report <path>         Generate HTML from the latest evaluation result
   help [command]        Show command help
@@ -26,11 +27,11 @@ Commands:
   --help, -h            Show help
 
 An evaluation with no category selected runs all applicable checks. Functional
-and baseline checks that lack required configuration are reported as skipped;
-the overall evaluation is incomplete, not successful.
+and baseline checks require configuration and explicit host-execution consent,
+or are reported as skipped; the overall evaluation is incomplete, not successful.
 
 Examples:
-  skill-eval evaluate ./my-skill
+  skill-eval evaluate ./my-skill --allow-host-execution
   skill-eval evaluate ./my-skill --all
   skill-eval evaluate ./my-skill --checks all
   skill-eval evaluate ./my-skill --checks functional
@@ -63,7 +64,7 @@ func run(args []string) int {
 	}
 	if args[0] == "help" {
 		if len(args) == 1 || args[1] == "evaluate" || args[1] == "security" ||
-			args[1] == "validate" || args[1] == "compare" || args[1] == "report" {
+			args[1] == "validate" || args[1] == "validate-archive" || args[1] == "compare" || args[1] == "report" {
 			fmt.Print(commandHelp(args[1:]))
 			return 0
 		}
@@ -82,6 +83,25 @@ func run(args []string) int {
 			return 2
 		}
 		args = append([]string{"security-scan"}, args[2:]...)
+	} else if command == "validate-archive" {
+		if len(args) == 2 && isHelp(args[1]) {
+			fmt.Print(commandHelp(args[:1]))
+			return 0
+		}
+		if len(args) != 2 || strings.HasPrefix(args[1], "-") {
+			fmt.Fprintln(os.Stderr, "validate-archive requires one zip path")
+			return 2
+		}
+		if _, err := os.Stat(args[1]); err != nil {
+			fmt.Fprintf(os.Stderr, "archive path %q is unavailable: %v\n", args[1], err)
+			return 2
+		}
+		if err := validateArchive(args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		fmt.Println("archive entries are safe")
+		return 0
 	} else if command != "evaluate" && command != "validate" && command != "compare" && command != "report" {
 		fmt.Fprintf(os.Stderr, "unknown command %q; run `skill-eval --help`\n", command)
 		return 2
@@ -120,6 +140,7 @@ func run(args []string) int {
 		return 3
 	}
 	cmd := exec.Command(node, append([]string{engine}, args...)...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
@@ -150,6 +171,10 @@ func validateArgs(args []string) error {
 			}
 			if cmd != "security-scan" && arg == "--recursive" {
 				return fmt.Errorf("--recursive is only supported by `security scan`")
+			}
+		case "--allow-host-execution":
+			if cmd != "evaluate" && cmd != "compare" {
+				return fmt.Errorf("--allow-host-execution is only supported by evaluate or compare")
 			}
 		case "--checks", "--runs", "--format", "--output":
 			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "--") {
@@ -220,10 +245,12 @@ func commandHelp(args []string) string {
 	case "evaluate":
 		return `Run the complete applicable evaluation suite, or select checks.
 
-Usage: skill-eval evaluate <path> [--all] [--checks all|security|structure|functional|baseline|quality] [--runs N]
+Usage: skill-eval evaluate <path> [--all] [--checks all|security|structure|functional|baseline|quality] [--runs N] [--allow-host-execution]
 
 With no category flag, --all, and --checks all, the same full suite runs.
 Missing functional/baseline configuration is reported as skipped/incomplete.
+Configured host commands require both an allowlist and explicit opt-in; required
+isolation is skipped if an isolation backend is unavailable.
 `
 	case "security", "security-scan":
 		return `Scan skills for prompt injection, credential exposure, exfiltration,
@@ -234,8 +261,10 @@ Usage: skill-eval security scan <path> [--strict] [--recursive] [--format json|h
 `
 	case "validate":
 		return "Validate SKILL.md frontmatter and referenced local files.\n\nUsage: skill-eval validate <path>\n"
+	case "validate-archive":
+		return "Validate a zip archive's paths, entry types, and uncompressed size limits without extraction.\n\nUsage: skill-eval validate-archive <zip>\n"
 	case "compare":
-		return "Compare configured baseline and skill test cases.\n\nUsage: skill-eval compare <path> [--runs N]\nRequires eval.json with cases and baselineDir.\n"
+		return "Compare configured baseline and skill test cases.\n\nUsage: skill-eval compare <path> [--runs N] [--allow-host-execution]\nRequires eval.json with cases and baselineDir. Host commands require an allowlist and explicit opt-in.\n"
 	case "report":
 		return "Generate an HTML report from the saved evaluation result.\n\nUsage: skill-eval report <path>\n"
 	default:

@@ -11,6 +11,7 @@ func TestValidateArgsAcceptsSupportedEvaluationForms(t *testing.T) {
 		{"evaluate", "./skill", "--all"},
 		{"evaluate", "./skill", "--checks", "all"},
 		{"evaluate", "./skill", "--checks", "functional"},
+		{"evaluate", "./skill", "--allow-host-execution"},
 		{"security-scan", "./skill", "--strict"},
 		{"security-scan", "./skills", "--recursive", "--format", "html", "--output", "report.html"},
 		{"validate", "./skill"},
@@ -34,6 +35,7 @@ func TestValidateArgsRejectsUnsupportedCombinationsActionably(t *testing.T) {
 		{[]string{"compare", "./skill", "--recursive"}, "only supported by `security scan`"},
 		{[]string{"security-scan", "./skill", "--format"}, "requires a value"},
 		{[]string{"evaluate", "./skill", "--checks", "functional", "--all"}, "cannot be combined"},
+		{[]string{"validate", "./skill", "--allow-host-execution"}, "only supported by evaluate or compare"},
 	}
 	for _, test := range tests {
 		err := validateArgs(test.args)

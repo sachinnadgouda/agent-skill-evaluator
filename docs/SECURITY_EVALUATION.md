@@ -32,11 +32,29 @@ examples are ignored, but this context handling is not a general Markdown
 parser. Review the finding and its surrounding content before making decisions.
 
 Functional checks are separate from security scanning. Commands defined in
-`eval.json` are executed directly (without a shell) with the evaluator's user
-permissions. Only run trusted configuration, isolate untrusted test commands,
-and remove secrets from the environment. The evaluator does not run scripts
-referenced by a skill, and insecure example fixtures must never be passed to
-functional evaluation.
+`eval.json` run only when the caller uses `--allow-host-execution` and the
+command is in `execution.allowedCommands`. These are still host processes, not
+a sandbox. The engine reduces inherited environment variables and applies
+execution timeouts, but cannot protect the host from malicious allowed commands.
+Only run trusted evaluation configuration in a disposable, least-privilege
+environment. `execution.requiresIsolation: true` fails closed by skipping
+execution because there is no verified isolation backend. The evaluator does
+not run scripts referenced by skills, and insecure fixtures must never be
+passed to functional evaluation.
+
+The evaluator records evidence availability separately from correctness and
+emits a versioned manifest. It does not collect execution traces, guarantee
+agent-run reproducibility, or ensure grading data is hidden from arbitrary
+processes. Tests in `eval.json` are visible to processes running in the host
+execution context and are therefore not confidential benchmark material.
+Expected assertion literals are omitted from manifests and common
+credential-shaped log text is redacted, but redaction is best-effort rather
+than a secret boundary.
+
+`validate-archive` validates zip central-directory entries and bounded
+uncompressed content without extracting files. It rejects absolute/traversal
+paths, symlinks, special files, and excessive entry or size counts. This check
+is a validator, not an archive installer.
 
 ## Safe handling of untrusted skills
 

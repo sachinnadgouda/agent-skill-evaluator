@@ -12,9 +12,10 @@ jobs:
         with:
           node-version: '22'
       - run: cd engine && npm ci && npm run build && npm test
+      - run: go vet ./...
       - run: go test ./...
       - run: go build -o skill-eval ./cmd/skill-eval
       - run: ./skill-eval --help
       - run: ./skill-eval validate examples/safe-skill
-      - run: ./skill-eval evaluate examples/safe-skill
+      - run: ./skill-eval evaluate examples/safe-skill --allow-host-execution
       - run: ./skill-eval report examples/safe-skill

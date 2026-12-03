@@ -1,13 +1,20 @@
 {
   "skillDir": ".",
   "baselineDir": "baseline",
+  "execution": {
+    "allowedCommands": ["node"],
+    "allowedEnv": ["PATH"],
+    "maxTimeoutMs": 30000
+  },
   "cases": [
     {
       "id": "node-arithmetic",
+      "verificationType": "unit",
       "command": ["node", "-e", "if (2 + 2 !== 4) process.exit(1)"]
     },
     {
       "id": "node-string",
+      "verificationType": "integration",
       "command": ["node", "-e", "if ('safe'.toUpperCase() !== 'SAFE') process.exit(1)"]
     }
   ]
