@@ -5,17 +5,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.22'
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - run: cd engine && npm ci && npm run build && npm test
-      - run: go vet ./...
-      - run: go test ./...
-      - run: go build -o skill-eval ./cmd/skill-eval
-      - run: ./skill-eval --help
-      - run: ./skill-eval validate examples/safe-skill
-      - run: ./skill-eval evaluate examples/safe-skill --allow-host-execution
-      - run: ./skill-eval report examples/safe-skill
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - run: node dist/cli.js --help
+      - run: node dist/cli.js validate examples/safe-skill
+      - run: node dist/cli.js evaluate examples/safe-skill --allow-host-execution
+      - run: node dist/cli.js report examples/safe-skill
+      - name: Verify strict scan rejects insecure fixtures
+        run: |
+          set +e
+          node dist/cli.js security scan examples/insecure-skills --recursive --strict
+          result=$?
+          set -e
+          test "$result" -eq 1

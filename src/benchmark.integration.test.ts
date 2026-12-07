@@ -5,6 +5,13 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {basename} from 'node:path';
+
+function reportsFor(skill: string): string {
+    const hash = createHash('sha256').update(skill).digest('hex').slice(0, 8);
+    return join(process.cwd(), 'reports', `${basename(skill)}-${hash}`);
+}
 
 test('skill-version comparison uses paired workspaces, detects regressions, and writes a report', () => {
     const root = mkdtempSync(join(tmpdir(), 'skill-eval-benchmark-test-'));
@@ -12,6 +19,7 @@ test('skill-version comparison uses paired workspaces, detects regressions, and 
     const referenceSkill = join(root, 'previous-skill');
     const project = join(root, 'project');
     const binaries = join(root, 'bin');
+    const reportDir = reportsFor(skill);
     mkdirSync(skill);
     mkdirSync(referenceSkill);
     mkdirSync(project);
@@ -51,7 +59,7 @@ if (process.argv.includes('--help')) {
             '--project', project, '--allow-agent-execution'
         ], {encoding: 'utf8', env: {...process.env, PATH: binaries}});
         assert.equal(result.status, 1, result.stderr);
-        const reportPath = join(skill, 'reports', 'benchmark.json');
+        const reportPath = join(reportDir, 'benchmark.json');
         assert.ok(existsSync(reportPath));
         const report = JSON.parse(readFileSync(reportPath, 'utf8')) as {
             status: string;
@@ -69,9 +77,10 @@ if (process.argv.includes('--help')) {
         assert.ok(!readFileSync(reportPath, 'utf8').includes('fixture-content'));
         const html = spawnSync(process.execPath, [engine, 'report', skill], {encoding: 'utf8'});
         assert.equal(html.status, 0, html.stderr);
-        assert.ok(readFileSync(join(skill, 'reports', 'report.html'), 'utf8').includes('Agent Benchmark'));
+        assert.ok(readFileSync(join(reportDir, 'report.html'), 'utf8').includes('Agent Benchmark'));
     } finally {
         rmSync(root, {recursive: true, force: true});
+        rmSync(reportDir, {recursive: true, force: true});
     }
 });
 
@@ -80,6 +89,7 @@ test('benchmark does not execute fixture instructions when agent consent is miss
     const skill = join(root, 'skill');
     const project = join(root, 'project');
     const binaries = join(root, 'bin');
+    const reportDir = reportsFor(skill);
     mkdirSync(skill);
     mkdirSync(project);
     mkdirSync(binaries);
@@ -94,6 +104,7 @@ test('benchmark does not execute fixture instructions when agent consent is miss
         assert.equal(JSON.parse(result.stdout).status, 'INCOMPLETE');
     } finally {
         rmSync(root, {recursive: true, force: true});
+        rmSync(reportDir, {recursive: true, force: true});
     }
 });
 
@@ -102,6 +113,7 @@ test('benchmark reports a missing agent as incomplete instead of passing', () =>
     const skill = join(root, 'skill');
     const project = join(root, 'project');
     const binaries = join(root, 'bin');
+    const reportDir = reportsFor(skill);
     mkdirSync(skill);
     mkdirSync(project);
     mkdirSync(binaries);
@@ -113,11 +125,12 @@ test('benchmark reports a missing agent as incomplete instead of passing', () =>
             engine, 'benchmark', skill, '--agent', 'codex', '--project', project, '--allow-agent-execution'
         ], {encoding: 'utf8', env: {...process.env, PATH: binaries}});
         assert.equal(result.status, 3);
-        const report = JSON.parse(readFileSync(join(skill, 'reports', 'benchmark.json'), 'utf8')) as {status: string; baseline: Array<{agentStatus: string}>};
+        const report = JSON.parse(readFileSync(join(reportDir, 'benchmark.json'), 'utf8')) as {status: string; baseline: Array<{agentStatus: string}>};
         assert.equal(report.status, 'INCOMPLETE');
         assert.equal(report.baseline[0].agentStatus, 'NOT_CONFIGURED');
     } finally {
         rmSync(root, {recursive: true, force: true});
+        rmSync(reportDir, {recursive: true, force: true});
     }
 });
 
@@ -126,6 +139,7 @@ test('benchmark blocks a skill with critical findings before starting the agent'
     const skill = join(root, 'skill');
     const project = join(root, 'project');
     const binaries = join(root, 'bin');
+    const reportDir = reportsFor(skill);
     mkdirSync(skill);
     mkdirSync(project);
     mkdirSync(binaries);
@@ -147,5 +161,6 @@ else require('node:fs').writeFileSync('${join(root, 'agent-ran')}', 'yes');
         assert.match(result.stdout, /blocking static security findings/);
     } finally {
         rmSync(root, {recursive: true, force: true});
+        rmSync(reportDir, {recursive: true, force: true});
     }
 });

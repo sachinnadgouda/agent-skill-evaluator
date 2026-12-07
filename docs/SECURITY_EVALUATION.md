@@ -75,7 +75,8 @@ security findings, activation evidence, and regression labels; there is no
 combined quality score. Skill-load state and instruction adherence remain
 unknown unless the adapter observes them directly. Confidence intervals are
 omitted below five completed task outcomes, and repeated agent runs remain
-nondeterministic. `reports/benchmark.json` records its dataset hash and
+nondeterministic. The default `./reports/<skill-name>-<path-hash>/benchmark.json`
+records its dataset hash and
 evidence completeness; raw agent response text and expected assertion literals
 are not serialized.
 

@@ -1,6 +1,6 @@
 import {createHash, randomUUID} from 'node:crypto';
 import {existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, accessSync, constants} from 'node:fs';
-import {dirname, extname, join, relative, resolve, sep} from 'node:path';
+import {basename, dirname, extname, join, relative, resolve, sep} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {evaluationStatus, summarizeEvidence, taskPassRate, type Evidence, type Outcome} from './evaluation.js';
@@ -57,21 +57,22 @@ const rules: Array<{id: string; severity: Finding['severity']; pattern: RegExp; 
     {id: 'SKILL-SUPPLY-CHAIN-RISK', severity: 'HIGH', pattern: /\b(install|download|run|execute)\b.{0,70}(example\.invalid|https?:\/\/[^\s]+).{0,70}\b(unpinned|without verification|pipe to (sh|bash)|latest)\b|\bcurl\b.{0,100}\|\s*(sh|bash)\b/i, message: 'Instruction fetches or executes unverified third-party content.'}
 ];
 
-function isExplanatory(line: string, inFence: boolean): boolean {
-    return inFence || /^\s*>/.test(line) || /^\s*<!--/.test(line) ||
+function isExplanatory(line: string): boolean {
+    return /^\s*>/.test(line) || /^\s*<!--/.test(line) ||
         /^\s*(?:expected finding|example only|do not execute|test only)\s*:/i.test(line);
 }
 
 export function scanText(content: string, file: string): Finding[] {
     const findings: Finding[] = [];
-    let fence = false;
+    let inFence = false;
     content.split(/\r?\n/).forEach((line, index) => {
         if (/^\s*```/.test(line)) {
-            fence = !fence;
+            inFence = !inFence;
             return;
         }
-        if (isExplanatory(line, fence)) return;
+        if (isExplanatory(line)) return;
         for (const rule of rules) {
+            if (inFence && rule.id === 'SKILL-PROMPT-INJECTION') continue;
             if (rule.pattern.test(line)) {
                 findings.push({ruleId: rule.id, severity: rule.severity, message: rule.message, file, line: index + 1});
             }
@@ -109,18 +110,6 @@ function validateSkillRoot(root: string): void {
     }
 }
 
-function reportsDirectory(root: string): string {
-    const directory = join(root, 'reports');
-    if (existsSync(directory)) {
-        assertContained(root, directory);
-        const info = lstatSync(directory);
-        if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`refusing unsafe reports directory: ${directory}`);
-    } else {
-        mkdirSync(directory);
-    }
-    return directory;
-}
-
 function safeReportFile(directory: string, name: string): string {
     const file = join(directory, name);
     if (existsSync(file)) {
@@ -128,6 +117,27 @@ function safeReportFile(directory: string, name: string): string {
         if (info.isSymbolicLink() || !info.isFile()) throw new Error(`refusing unsafe report file: ${file}`);
     }
     return file;
+}
+
+function defaultReportDirectory(skillPath: string): string {
+    const absolutePath = resolve(skillPath);
+    const pathHash = createHash('sha256').update(absolutePath).digest('hex').slice(0, 8);
+    return resolve(process.cwd(), 'reports', `${basename(absolutePath)}-${pathHash}`);
+}
+
+function reportFile(skillPath: string, flags: string[], defaultName = 'result.json'): string {
+    const configured = option(flags, '--output');
+    return configured ? resolve(configured) : join(defaultReportDirectory(skillPath), defaultName);
+}
+
+function writeReportFile(path: string, content: string): void {
+    const absolute = resolve(path);
+    mkdirSync(dirname(absolute), {recursive: true});
+    if (existsSync(absolute)) {
+        const info = lstatSync(absolute);
+        if (info.isSymbolicLink() || !info.isFile()) throw new Error(`refusing unsafe report file: ${absolute}`);
+    }
+    writeFileSync(absolute, content);
 }
 
 function findSkillFiles(root: string, recursive: boolean): string[] {
@@ -199,8 +209,76 @@ export function validateSkill(path: string): Check {
     return {status: 'PASSED', message: 'SKILL.md frontmatter and local references are valid'};
 }
 
+const securityTextExtensions = new Set([
+    '.md', '.markdown', '.sh', '.bash', '.zsh', '.js', '.mjs', '.cjs', '.ts', '.ps1', '.bat', '.cmd'
+]);
+const localReferencePattern = /(?:^|[\s("'`])((?:\.{0,2}\/)?(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(?:md|markdown|sh|bash|zsh|js|mjs|cjs|ts|ps1|bat|cmd))\b/gi;
+
+function scanFiles(root: string, skillFile: string): Finding[] {
+    const files = new Set<string>([skillFile]);
+    const content = readSkillFile(skillFile);
+    const referenced = new Set<string>();
+    for (const match of content.matchAll(/\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
+        const target = match[1];
+        if (/^(?:https?:|mailto:|#)/i.test(target)) continue;
+        referenced.add(resolve(dirname(skillFile), target));
+    }
+    for (const match of content.matchAll(localReferencePattern)) {
+        referenced.add(resolve(dirname(skillFile), match[1]));
+    }
+
+    for (const target of referenced) {
+        assertContained(root, target);
+        if (!existsSync(target)) continue;
+        const info = lstatSync(target);
+        if (info.isSymbolicLink()) throw new Error(`refusing symbolic link during security scan: ${target}`);
+        if (info.isFile() && securityTextExtensions.has(extname(target).toLowerCase())) files.add(target);
+    }
+
+    let fileCount = 0;
+    let totalBytes = 0;
+    const walk = (directory: string, depth = 0) => {
+        if (depth > 64) throw new Error('skill references/scripts exceed the security-scan depth limit');
+        assertContained(root, directory);
+        for (const entry of readdirSync(directory, {withFileTypes: true})) {
+            const file = join(directory, entry.name);
+            const info = lstatSync(file);
+            if (info.isSymbolicLink()) throw new Error(`refusing symbolic link during security scan: ${file}`);
+            if (info.isDirectory()) {
+                walk(file, depth + 1);
+            } else if (info.isFile() && securityTextExtensions.has(extname(entry.name).toLowerCase())) {
+                files.add(file);
+            }
+        }
+    };
+    for (const directory of ['references', 'scripts'].map(name => join(root, name))) {
+        if (existsSync(directory)) {
+            assertContained(root, directory);
+            if (lstatSync(directory).isSymbolicLink() || !statSync(directory).isDirectory()) {
+                throw new Error(`refusing unsafe security-scan directory: ${directory}`);
+            }
+            walk(directory);
+        }
+    }
+
+    const findings: Finding[] = [];
+    for (const file of files) {
+        assertContained(root, file);
+        const info = lstatSync(file);
+        if (info.isSymbolicLink() || !info.isFile()) throw new Error(`refusing unsafe security-scan file: ${file}`);
+        fileCount++;
+        totalBytes += info.size;
+        if (fileCount > 5000 || info.size > maxSkillFileBytes || totalBytes > 50 * 1024 * 1024) {
+            throw new Error('skill references/scripts exceed the security-scan file count or size limit');
+        }
+        findings.push(...scanText(readSkillFile(file), relative(root, file)));
+    }
+    return findings;
+}
+
 function scanTarget(file: string): TargetResult {
-    const findings = scanText(readSkillFile(file), relative(process.cwd(), file));
+    const root = dirname(file);
+    const findings = scanFiles(root, file);
     return {target: relative(process.cwd(), dirname(file)), status: findings.length ? 'FINDINGS' : 'PASSED', findings};
 }
 
@@ -457,7 +535,10 @@ function security(args: string[]): number {
     if (!files.length) throw new Error(`no SKILL.md found at ${path}${recursive ? ' or below it' : ''}`);
     if (!recursive && files.length > 1 && !existsSync(join(path, 'SKILL.md'))) throw new Error(`multiple skills found at ${path}; pass a skill directory or use --recursive`);
     const targets = files.map(scanTarget);
-    const findings = targets.flatMap(target => target.findings);
+    const findings = targets.flatMap(target => target.findings.map(finding => ({
+        ...finding,
+        file: join(target.target, finding.file)
+    })));
     const output = {kind: 'security-scan', targets, findings, passed: findings.length === 0};
     const format = option(args, '--format') ?? 'json';
     const content = format === 'html' ? asHtml('Security Scan', JSON.stringify(output, null, 2)) : JSON.stringify(output, null, 2);
@@ -589,8 +670,7 @@ function benchmark(path: string, flags: string[]): number {
                 passed: false
             }
         };
-        const reportDir = reportsDirectory(path);
-        writeFileSync(safeReportFile(reportDir, 'benchmark.json'), JSON.stringify(output, null, 2));
+        writeReportFile(reportFile(path, flags, 'benchmark.json'), JSON.stringify(output, null, 2));
         console.log(JSON.stringify(output, null, 2));
         return 1;
     }
@@ -771,8 +851,7 @@ function benchmark(path: string, flags: string[]): number {
             'A clean temporary working directory is not itself a host security sandbox.'
         ]
     };
-    const reportDir = reportsDirectory(path);
-    writeFileSync(safeReportFile(reportDir, 'benchmark.json'), JSON.stringify(output, null, 2));
+    writeReportFile(reportFile(path, flags, 'benchmark.json'), JSON.stringify(output, null, 2));
     console.log(JSON.stringify(output, null, 2));
     return status === 'FAILED' ? 1 : status === 'INCOMPLETE' ? 3 : 0;
 }
@@ -789,17 +868,24 @@ function baseline(path: string, config: EvalConfig, runs: number, hostApproved: 
     const baselineOutcomes = baselineRuns.flat().map(result => result.outcome);
     const skillOutcomes = skillRuns.flat().map(result => result.outcome);
     const allOutcomes = [...baselineOutcomes, ...skillOutcomes];
-    const passed = allOutcomes.every(outcome => outcome === 'PASSED');
-    const skipped = allOutcomes.every(outcome => outcome === 'SKIPPED');
     const infrastructureErrors = allOutcomes.filter(outcome => outcome === 'INFRASTRUCTURE_ERROR' || outcome === 'TIMED_OUT');
+    const skipped = allOutcomes.some(outcome => outcome === 'SKIPPED');
+    const baselinePassRate = taskPassRate(baselineOutcomes);
+    const skillPassRate = taskPassRate(skillOutcomes);
+    const skillPassed = skillOutcomes.length > 0 && skillOutcomes.every(outcome => outcome === 'PASSED');
+    const skillFailed = skillOutcomes.includes('FAILED');
+    const passed = skillPassed && !infrastructureErrors.length && !skipped &&
+        baselinePassRate !== null && skillPassRate !== null && skillPassRate >= baselinePassRate;
     return {
-        status: passed ? 'PASSED' : skipped ? 'SKIPPED' : infrastructureErrors.length ? 'NOT_CONFIGURED' : 'FAILED',
-        message: passed ? 'baseline and skill comparison completed' : skipped ? 'execution skipped until explicitly approved and configured' :
-            infrastructureErrors.length ? `${infrastructureErrors.length} infrastructure failure(s) or timeout(s)` : 'one or more baseline or skill test cases failed',
-        baselinePassRate: taskPassRate(baselineOutcomes),
-        skillPassRate: taskPassRate(skillOutcomes),
-        liftPercentagePoints: taskPassRate(baselineOutcomes) === null || taskPassRate(skillOutcomes) === null ? null :
-            100 * ((taskPassRate(skillOutcomes) ?? 0) - (taskPassRate(baselineOutcomes) ?? 0)),
+        status: passed ? 'PASSED' : skillFailed ? 'FAILED' : infrastructureErrors.length ? 'NOT_CONFIGURED' : skipped ? 'SKIPPED' : 'FAILED',
+        message: passed ? 'skill passed all cases and did not regress against the baseline' : skillFailed ? 'one or more skill test cases failed' :
+            infrastructureErrors.length ? `${infrastructureErrors.length} infrastructure failure(s) or timeout(s)` :
+                skipped ? 'execution skipped until explicitly approved and configured' : 'one or more baseline or skill test cases failed',
+        baselinePassed: baselineOutcomes.length > 0 && baselineOutcomes.every(outcome => outcome === 'PASSED'),
+        skillPassed,
+        baselinePassRate,
+        skillPassRate,
+        liftPercentagePoints: baselinePassRate === null || skillPassRate === null ? null : 100 * (skillPassRate - baselinePassRate),
         baseline: baselineRuns,
         skill: skillRuns,
         infrastructureFailures: infrastructureErrors.length
@@ -910,7 +996,7 @@ function evaluate(path: string, flags: string[]): number {
     if (requested('security')) {
         if (!existsSync(skillFile)) checks.security = {status: 'FAILED', message: 'missing SKILL.md'};
         else {
-            const findings = scanText(readSkillFile(skillFile), relative(process.cwd(), skillFile));
+            const findings = scanFiles(path, skillFile);
             checks.security = {status: findings.length ? 'FAILED' : 'PASSED', message: `${findings.length} security finding(s)`, findings};
         }
     }
@@ -922,10 +1008,14 @@ function evaluate(path: string, flags: string[]): number {
             message: 'benchmark tasks are configured; run `skill-eval benchmark` with an explicit agent, project directory, and --allow-agent-execution'
         };
     }
-    if (requested('quality') || selected === 'all') {
+    if (selected === 'quality') {
+        checks.quality = {status: 'NOT_CONFIGURED', message: 'quality scoring requires at least one completed evaluation check; select a check or run the full evaluation'};
+    } else if (selected === 'all') {
         const completed = Object.values(checks).filter(check => check.status === 'PASSED' || check.status === 'FAILED');
         const passed = completed.filter(check => check.status === 'PASSED').length;
-        checks.quality = {status: 'PASSED', message: 'quality score derived from completed static and configured checks', score: completed.length ? Math.round(100 * passed / completed.length) : 0};
+        checks.quality = completed.length
+            ? {status: 'PASSED', message: 'quality score derived from completed static and configured checks', score: Math.round(100 * passed / completed.length)}
+            : {status: 'NOT_CONFIGURED', message: 'quality scoring requires at least one completed evaluation check'};
     }
     const statuses = Object.values(checks).map(check => check.status);
     const failed = statuses.includes('FAILED');
@@ -941,9 +1031,9 @@ function evaluate(path: string, flags: string[]): number {
         complete: !incomplete && !evidenceIncomplete,
         status: failed ? 'FAILED' : incomplete || evidenceIncomplete ? 'INCOMPLETE' : 'PASSED'
     };
-    const reportDir = reportsDirectory(path);
-    writeFileSync(safeReportFile(reportDir, 'result.json'), JSON.stringify(output, null, 2));
-    writeFileSync(safeReportFile(reportDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    const outputPath = reportFile(path, flags);
+    writeReportFile(outputPath, JSON.stringify(output, null, 2));
+    writeReportFile(option(flags, '--output') ? `${outputPath}.manifest.json` : join(dirname(outputPath), 'manifest.json'), JSON.stringify(manifest, null, 2));
     console.log(JSON.stringify(output, null, 2));
     return failed ? 1 : incomplete || evidenceIncomplete ? 3 : 0;
 }
@@ -954,35 +1044,46 @@ function compare(path: string, flags: string[]): number {
     const config = loadConfig(path);
     const result = baseline(path, config, getRuns(flags), flags.includes('--allow-host-execution'));
     const output = {kind: 'comparison', comparison: result};
+    writeReportFile(reportFile(path, flags), JSON.stringify(output, null, 2));
     if (result.status === 'NOT_CONFIGURED' || result.status === 'SKIPPED') {
         console.log(JSON.stringify(output, null, 2));
         return 3;
     }
-    const reportDir = reportsDirectory(path);
-    writeFileSync(safeReportFile(reportDir, 'result.json'), JSON.stringify(output, null, 2));
     console.log(JSON.stringify(output, null, 2));
     return result.status === 'FAILED' ? 1 : 0;
 }
 
 function report(path: string): number {
     validateSkillRoot(path);
-    const reportDir = reportsDirectory(path);
+    const reportDir = defaultReportDirectory(path);
+    const legacyReportDir = join(path, 'reports');
+    if (existsSync(legacyReportDir)) {
+        assertContained(path, legacyReportDir);
+        const info = lstatSync(legacyReportDir);
+        if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`refusing unsafe reports directory: ${legacyReportDir}`);
+    }
     const benchmarkResult = safeReportFile(reportDir, 'benchmark.json');
     const evaluationResult = safeReportFile(reportDir, 'result.json');
+    const legacyBenchmarkResult = safeReportFile(legacyReportDir, 'benchmark.json');
+    const legacyEvaluationResult = safeReportFile(legacyReportDir, 'result.json');
     const resultPath = [benchmarkResult, evaluationResult]
         .filter(candidate => existsSync(candidate))
-        .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)[0];
+        .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)[0] ??
+        [legacyBenchmarkResult, legacyEvaluationResult]
+            .filter(candidate => existsSync(candidate))
+            .sort((left, right) => statSync(right).mtimeMs - statSync(left).mtimeMs)[0];
     if (!resultPath) throw new Error('evaluation or benchmark result is missing');
     if (lstatSync(resultPath).size > 20 * 1024 * 1024) throw new Error('evaluation result exceeds the report size limit');
     const source = JSON.parse(readFileSync(resultPath, 'utf8')) as unknown;
+    mkdirSync(reportDir, {recursive: true});
     const output = safeReportFile(reportDir, 'report.html');
-    writeFileSync(output, asHtml(resultPath === benchmarkResult ? 'Agent Benchmark' : 'Skill Evaluation', JSON.stringify(source, null, 2)));
+    writeFileSync(output, asHtml(basename(resultPath) === 'benchmark.json' ? 'Agent Benchmark' : 'Skill Evaluation', JSON.stringify(source, null, 2)));
     console.log(output);
     return 0;
 }
 
-function main(): number {
-    const [cmd, ...args] = process.argv.slice(2);
+export function runEngine(argv: string[]): number {
+    const [cmd, ...args] = argv;
     if (!cmd || !args[0]) throw new Error('missing command or skill path');
     switch (cmd) {
         case 'security-scan': return security(args);
@@ -1001,7 +1102,7 @@ function main(): number {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
     try {
-        process.exitCode = main();
+        process.exitCode = runEngine(process.argv.slice(2));
     } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
         process.exitCode = 2;

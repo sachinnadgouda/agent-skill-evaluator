@@ -16,12 +16,6 @@ coverage/
 *.dll
 *.so
 *.dylib
-*.a
-*.test
-*.out
-*.cover
-*.coverprofile
-*.prof
 /skill-eval
 
 # Logs, temporary files, and caches
@@ -46,7 +40,6 @@ Desktop.ini
 # Local environment and secret files
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 *.p12

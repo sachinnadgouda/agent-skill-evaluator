@@ -14,4 +14,4 @@ description: Evaluate coding-agent skills with reproducible executable test case
 5. Never claim that executing the same fixture twice proves a skill caused improvement. Preserve raw evidence and
    require human review before updating a skill.
 
-This skill uses the Go CLI and TypeScript engine included in the repository. No Python runtime is required.
+This skill uses the TypeScript CLI included in the repository. No Python runtime is required.

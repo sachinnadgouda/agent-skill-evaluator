@@ -1,6 +1,6 @@
 # Agent Skill Evaluator
 
-`skill-eval` is a Go CLI backed by a TypeScript evaluation engine. It checks
+`skill-eval` is a TypeScript/Node.js CLI. It checks
 agent-skill structure and static security, runs explicitly configured functional
 cases, compares them with an optional configured baseline, and writes
 consolidated reports. Its opt-in benchmark command pairs clean baseline and
@@ -9,20 +9,21 @@ only; they never execute skill instructions.
 
 ## Quick Start
 
-Requirements: Go 1.22+, Node.js 20+, and npm. Node.js is needed for validation,
-security, evaluation, comparison, and report commands; root help and version
-are available without building the engine.
+Requirements: Node.js 20+ and npm.
 
 ```sh
-cd engine && npm ci && npm run build
-cd ..
-go build -o skill-eval ./cmd/skill-eval
-./skill-eval --help
-./skill-eval evaluate examples/safe-skill --allow-host-execution
+npm ci
+npm run build
+npm test
+node dist/cli.js --help
+node dist/cli.js evaluate examples/safe-skill --allow-host-execution
+npm link
+skill-eval --help
 ```
 
 The safe example contains harmless configured Node.js assertions and a local
-baseline. Evaluations write `reports/result.json` under the target skill.
+baseline. Evaluations write under `./reports/<skill-name>-<path-hash>/` in the
+current working directory; `--output <file>` selects a custom result path.
 
 ## Default Behavior
 
@@ -48,19 +49,20 @@ the default evaluation reports the live-agent check as `NOT_CONFIGURED` until
 the explicit benchmark command is run with an agent, project template, and
 consent. A check can be selected with
 `--checks security|structure|functional|baseline|quality`; unselected checks
-are not run.
+are not run. Quality is a summary, so `--checks quality` alone reports
+`NOT_CONFIGURED` and exit code 3 rather than assigning a zero score.
 
 Running `skill-eval` without arguments prints help and never guesses a target.
 
 ## CLI Reference
 
 ```text
-skill-eval evaluate <path> [--all] [--checks <category>] [--runs N] [--allow-host-execution]
+skill-eval evaluate <path> [--all] [--checks <category>] [--runs N] [--output file] [--allow-host-execution]
 skill-eval security scan <path> [--strict] [--recursive] [--format json|html] [--output file]
 skill-eval validate <path>
-skill-eval compare <path> [--runs N] [--allow-host-execution]
+skill-eval compare <path> [--runs N] [--output file] [--allow-host-execution]
 skill-eval benchmark <path> --agent codex|claude --project <directory> [--runs N] [--allow-agent-execution]
-skill-eval compare <path> --reference-skill <directory> --agent codex|claude --project <directory> [--runs N] [--allow-agent-execution]
+skill-eval compare <path> --reference-skill <directory> --agent codex|claude --project <directory> [--runs N] [--output file] [--allow-agent-execution]
 skill-eval validate-archive <zip>
 skill-eval report <path>
 skill-eval --help
@@ -78,6 +80,9 @@ skill-eval help [command]
 - `--allow-host-execution`: explicit per-invocation opt-in to run allowlisted
   `eval.json` commands on the current host with a reduced environment. This is
   not process isolation. No sandbox/isolation claim is made.
+- `--output <file>`: for `evaluate`, `compare`, and `benchmark`, write the
+  result outside the target skill by default or to the specified result path.
+  Evaluation manifests are written beside custom result files.
 - `security scan`: run the built-in static scanner. `--strict` returns exit 1
   for HIGH or CRITICAL findings. `--recursive` discovers each nested
   `SKILL.md` as an independent target. `--format html` and `--output` control
@@ -100,7 +105,8 @@ skill-eval help [command]
   execution before the agent starts. No agent CLI is installed automatically.
 - `validate-archive`: inspect zip paths, entry types, and bounded sizes without
   extracting archive contents.
-- `report`: generate HTML from the latest evaluation or benchmark JSON report.
+- `report`: generate HTML from the latest default-location evaluation or
+  benchmark JSON report, with support for legacy `<skill>/reports` results.
 - `--runs N`: repeat configured test cases 1–100 times for `evaluate` or
   `compare`, or `benchmark` (benchmark allows 1–20 runs).
 
@@ -112,7 +118,7 @@ error. Exit codes are stable for CI:
 | `0` | Requested checks completed and passed (non-strict scans may still report findings) |
 | `1` | Evaluation failed or policy violations detected |
 | `2` | Invalid arguments/configuration, malformed input, or an unavailable skill path |
-| `3` | Required evaluation could not complete, such as missing configuration or Node.js |
+| `3` | Required evaluation could not complete, such as missing configuration or execution consent |
 
 ## Security Scanning
 
@@ -152,8 +158,9 @@ disposable least-privilege environment, and keep secrets out of that environment
 Set `requiresIsolation: true` to make the engine skip execution because it
 currently cannot establish a sandbox.
 
-Each evaluation writes a versioned `reports/manifest.json` alongside the
-backward-compatible `reports/result.json`. It records the dataset hash,
+Each evaluation writes a versioned `manifest.json` alongside `result.json` in
+the default report directory. A stable path hash prevents same-named skills
+from overwriting each other's results. It records the dataset hash,
 environment, limits, outcomes, infrastructure errors, and evidence completeness.
 Evidence completeness is reported separately from task correctness; execution
 traces are not collected by the current command runner. Expected assertion
@@ -218,7 +225,7 @@ untrusted agent or guarantee benchmark confidentiality. Do not treat
 
 ## Troubleshooting
 
-- **Engine not found:** run `cd engine && npm ci && npm run build`.
+- **CLI not built:** run `npm ci && npm run build`.
 - **Node.js not found:** install Node.js 20+ and ensure `node` is on `PATH`.
 - **Evaluation is incomplete:** add nonempty `cases` to `eval.json`; configure
   `baselineDir` for comparison. Benchmarks also need `benchmark.tasks`,
@@ -232,11 +239,11 @@ untrusted agent or guarantee benchmark confidentiality. Do not treat
 
 ## Architecture
 
-- `cmd/skill-eval`: Go command parsing, help, argument validation, version, and
-  stable process exit codes.
-- `engine/src`: TypeScript static checks, configured case execution, agent
+- `src/cli.ts`: command parsing, help, argument validation, version, and stable
+  process exit codes.
+- `src`: TypeScript static checks, archive validation, configured case execution, agent
   adapters, paired workspaces, benchmark metrics, and report generation;
-  compiled to `engine/dist`.
+  compiled to `dist`.
 - `examples`: safe evaluation example and isolated insecure scanner fixtures.
 - `docs`: security-rule behavior, safe handling, and fixture expectations.
 
